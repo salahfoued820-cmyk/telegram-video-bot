@@ -6,16 +6,18 @@ import requests
 import edge_tts
 from threading import Thread
 from flask import Flask
-from moviepy.editor import VideoFileClip, concatenate_videoclips, AudioFileClip
+from PIL import Image
+from io import BytesIO
+from moviepy.editor import ImageClip, concatenate_videoclips, AudioFileClip
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes, CommandHandler
 
 # ---------------------- Config ----------------------
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-HF_TOKEN = os.getenv("HF_TOKEN") # توكن مجاني من موقع Hugging Face
+HF_TOKEN = os.getenv("HF_TOKEN")
 
 MAX_CLIPS = 3
-MAX_VIDEO_DURATION = 15
+CLIP_DURATION = 4  # مدة كل مشهد بالثواني
 
 # ---------------------- Keep Alive Server for Render ----------------------
 app_web = Flask('')
@@ -29,39 +31,63 @@ def run_web():
     app_web.run(host='0.0.0.0', port=port)
 
 # ---------------------- Core Functions ----------------------
+def translate_to_english(text):
+    """ترجمة النص العربي للإنجليزية مجاناً ليفهمه نموذج الرسم بدقة"""
+    if not re.search(r'[\u0600-\u06FF]', text):
+        return text
+    try:
+        url = "https://googleapis.com"
+        params = {"client": "gtx", "sl": "ar", "tl": "en", "dt": "t", "q": text}
+        res = requests.get(url, params=params, timeout=10).json()
+        return "".join([item[0] for item in res[0]])
+    except:
+        return text
+
 def split_story(story, max_scenes=MAX_CLIPS):
-    """تقسيم القصة بناءً على النقطة أو الفاصلة أو السطر الجديد"""
-    sentences = [s.strip() for s in re.split(r'[.\n؟!]+', story) if len(s.strip()) > 3]
+    """تقسيم القصة إلى مشاهد"""
+    sentences = [s.strip() for s in re.split(r'[.\n؟!،]+', story) if len(s.strip()) > 3]
+    if not sentences:
+        sentences = [story]
     prompts = []
     for s in sentences[:max_scenes]:
-        prompts.append(f"{s}, cinematic shot, smooth motion, 8k, high quality")
+        en_scene = translate_to_english(s)
+        prompts.append(f"{en_scene}, cinematic lighting, ultra detailed, 8k, dramatic atmosphere, photorealistic")
     return prompts
 
-def generate_cloud_clip(prompt, index):
-    """توليد الفيديو عبر سحابة Hugging Face المجانية"""
-    # تم استخدام رابط نموذج توليد الفيديو المباشر عبر واجهة Hugging Face
+def generate_animated_scene(prompt, index):
+    """توليد صورة عالية الدقة عبر رابط Hugging Face الجديد وتحويلها لمشهد فيديو متحرك"""
     API_URL = "https://huggingface.co"
     headers = {"Authorization": f"Bearer {HF_TOKEN}"}
     
     try:
-        response = requests.post(API_URL, headers=headers, json={"inputs": prompt}, timeout=90)
+        response = requests.post(API_URL, headers=headers, json={"inputs": prompt}, timeout=60)
         if response.status_code == 200:
-            video_path = f"temp_clip_{index}.mp4"
-            with open(video_path, "wb") as f:
-                f.write(response.content)
-            return video_path
+            img_path = f"temp_img_{index}.jpg"
+            img = Image.open(BytesIO(response.content)).convert("RGB")
+            img = img.resize((768, 512))
+            img.save(img_path)
+            
+            # تحويل الصورة إلى مقطع فيديو بتأثير حركة سينمائية (Zoom-in)
+            clip_path = f"temp_clip_{index}.mp4"
+            clip = ImageClip(img_path).set_duration(CLIP_DURATION)
+            clip = clip.resize(lambda t: 1 + 0.04 * t)  # تقريب تدريجي ناعم
+            clip.write_videofile(clip_path, fps=24, codec="libx264", audio=False, verbose=False, logger=None)
+            clip.close()
+            
+            if os.path.exists(img_path):
+                os.remove(img_path)
+            return clip_path
         else:
             print(f"HF API Error ({response.status_code}): {response.text}")
             return None
     except Exception as e:
-        print(f"Request error: {e}")
+        print(f"Scene generation error: {e}")
         return None
 
 async def text_to_speech_free(text):
-    """تحويل النص إلى صوت مجاناً باستخدام Edge-TTS مع كشف اللغة تلقائياً"""
+    """تحويل القصة إلى صوت عربي أو إنجليزي احترافي مجاناً"""
     try:
         audio_path = "temp_audio.mp3"
-        # التحقق مما إذا كان النص يحتوي على حروف عربية لاختيار الصوت المناسب
         is_arabic = bool(re.search(r'[\u0600-\u06FF]', text))
         voice = "ar-SA-HamedNeural" if is_arabic else "en-US-AndrewNeural"
         
@@ -80,11 +106,14 @@ def merge_clips_with_audio(clip_paths, audio_path, output_path="output_story.mp4
             
         final = concatenate_videoclips(clips, method="compose")
         audio = AudioFileClip(audio_path)
-        final = final.set_audio(audio)
         
-        if final.duration > MAX_VIDEO_DURATION:
-            final = final.subclip(0, MAX_VIDEO_DURATION)
+        # ضبط مدة الفيديو لتطابق مدة الصوت تماماً
+        if audio.duration > final.duration:
+            final = final.loop(duration=audio.duration)
+        else:
+            final = final.subclip(0, audio.duration)
             
+        final = final.set_audio(audio)
         final.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
         
         for c in clips:
@@ -101,36 +130,35 @@ def merge_clips_with_audio(clip_paths, audio_path, output_path="output_story.mp4
 async def handle_story(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = update.message.text
     if len(text) < 10:
-        await update.message.reply_text("❗ القصة قصيرة جداً، أرسل فكرة أطول قليلاً (يفضل كتابة وصف المشاهد بالإنجليزية لدقة الفيديو).")
+        await update.message.reply_text("❗ القصة قصيرة جداً، أرسل فكرة أطول قليلاً.")
         return
 
-    await update.message.reply_text("🔄 جاري تحليل القصة وتوليد المشاهد مجاناً عبر السحابة...")
+    await update.message.reply_text("🔄 جاري تحليل القصة وتوليد المشاهد السينمائية...")
     loop = asyncio.get_event_loop()
     
     scenes = await loop.run_in_executor(None, split_story, text)
     clip_paths = []
 
     for i, s in enumerate(scenes):
-        await ctx.bot.send_message(chat_id=update.effective_chat.id, text=f"🎨 جاري توليد المشهد {i+1}/{len(scenes)}...")
-        path = await loop.run_in_executor(None, generate_cloud_clip, s, i)
+        await ctx.bot.send_message(chat_id=update.effective_chat.id, text=f"🎨 جاري رسم وتحريك المشهد {i+1}/{len(scenes)}...")
+        path = await loop.run_in_executor(None, generate_animated_scene, s, i)
         if path:
             clip_paths.append(path)
         else:
-            await ctx.bot.send_message(chat_id=update.effective_chat.id, text=f"⚠️ تعذر توليد المشهد {i+1} (النموذج السحابي قيد الاستيقاظ، أعد المحاولة بعد 30 ثانية).")
+            await ctx.bot.send_message(chat_id=update.effective_chat.id, text=f"⚠️ تعذر توليد المشهد {i+1}، تأكد من صلاحية HF_TOKEN.")
             break
 
     if not clip_paths:
         await ctx.bot.send_message(chat_id=update.effective_chat.id, text="❌ فشل توليد الفيديو.")
         return
 
-    await ctx.bot.send_message(chat_id=update.effective_chat.id, text="🔊 جاري توليد التعليق الصوتي المجاني...")
-    # استدعاء دالة الصوت مباشرة لأنها غير متزامنة (async)
+    await ctx.bot.send_message(chat_id=update.effective_chat.id, text="🔊 جاري توليد التعليق الصوتي...")
     audio_path = await text_to_speech_free(text)
     if not audio_path:
         await ctx.bot.send_message(chat_id=update.effective_chat.id, text="❌ تعذر توليد الصوت.")
         return
 
-    await ctx.bot.send_message(chat_id=update.effective_chat.id, text="🎞️ جاري دمج الصوت والصورة...")
+    await ctx.bot.send_message(chat_id=update.effective_chat.id, text="🎞️ جاري المونتاج ودمج الصوت والصورة...")
     final_path = await loop.run_in_executor(None, merge_clips_with_audio, clip_paths, audio_path)
 
     if final_path and os.path.exists(final_path):
@@ -145,7 +173,7 @@ async def handle_story(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def start_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "👋 مرحباً! أرسل لي قصة قصيرة (يفضل بالإنجليزية لنتائج فيديو أدق) وسأحولها إلى فيديو ناطق مجاناً."
+        "👋 مرحباً! أرسل لي أي قصة بالعربية أو الإنجليزية وسأحولها إلى فيديو ناطق بالصوت والصورة مجاناً."
     )
 
 # ---------------------- Main ----------------------
@@ -159,4 +187,3 @@ if __name__ == "__main__":
     
     print("🤖 Free Bot is running...")
     app.run_polling()
-      
