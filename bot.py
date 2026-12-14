@@ -8,13 +8,14 @@ from threading import Thread
 from flask import Flask
 from PIL import Image
 from io import BytesIO
-from moviepy.editor import ImageClip, concatenate_videoclips, AudioFileClip
+from moviepy.editor import ImageClip, VideoFileClip, concatenate_videoclips, AudioFileClip
 from telegram import Update
 from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTypes, CommandHandler
 
 # ---------------------- Config ----------------------
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 HF_TOKEN = os.getenv("HF_TOKEN")
+HF_IMAGE_MODEL = os.getenv("HF_IMAGE_MODEL", "black-forest-labs/FLUX.1-schnell")
 
 MAX_CLIPS = 3
 CLIP_DURATION = 4
@@ -36,11 +37,19 @@ def translate_to_english(text):
     if not re.search(r'[\u0600-\u06FF]', text):
         return text
     try:
-        url = "https://googleapis.com"
-        params = {"client": "gtx", "sl": "ar", "tl": "en", "dt": "t", "q": text}
-        res = requests.get(url, params=params, timeout=10).json()
-        return "".join([item[0] for item in res[0]])
-    except:
+        url = "https://translate.googleapis.com/translate_a/single"
+        params = {
+            "client": "gtx",
+            "sl": "ar",
+            "tl": "en",
+            "dt": "t",
+            "q": text,
+        }
+        headers = {"User-Agent": "Mozilla/5.0"}
+        res = requests.get(url, params=params, headers=headers, timeout=10).json()
+        return "".join([item[0] for item in res[0] if item and item[0]])
+    except Exception as e:
+        print(f"Translate error: {e}")
         return text
 
 def split_story(story, max_scenes=MAX_CLIPS):
@@ -56,23 +65,28 @@ def split_story(story, max_scenes=MAX_CLIPS):
 
 def generate_animated_scene(prompt, index):
     """توليد صورة عبر Hugging Face وتحويلها لمشهد فيديو متحرك"""
-    API_URL = "https://huggingface.co"
+    api_url = f"https://api-inference.huggingface.co/models/{HF_IMAGE_MODEL}"
     headers = {"Authorization": f"Bearer {HF_TOKEN}"}
-    
+
     try:
-        response = requests.post(API_URL, headers=headers, json={"inputs": prompt}, timeout=60)
+        response = requests.post(
+            api_url,
+            headers=headers,
+            json={"inputs": prompt},
+            timeout=90,
+        )
         if response.status_code == 200:
             img_path = f"temp_img_{index}.jpg"
             img = Image.open(BytesIO(response.content)).convert("RGB")
             img = img.resize((768, 512))
             img.save(img_path)
-            
+
             clip_path = f"temp_clip_{index}.mp4"
             clip = ImageClip(img_path).set_duration(CLIP_DURATION)
             clip = clip.resize(lambda t: 1 + 0.04 * t)
             clip.write_videofile(clip_path, fps=24, codec="libx264", audio=False, verbose=False, logger=None)
             clip.close()
-            
+
             if os.path.exists(img_path):
                 os.remove(img_path)
             return clip_path
@@ -89,7 +103,7 @@ async def text_to_speech_free(text):
         audio_path = "temp_audio.mp3"
         is_arabic = bool(re.search(r'[\u0600-\u06FF]', text))
         voice = "ar-SA-HamedNeural" if is_arabic else "en-US-AndrewNeural"
-        
+
         communicate = edge_tts.Communicate(text, voice)
         await communicate.save(audio_path)
         return audio_path
@@ -102,23 +116,23 @@ def merge_clips_with_audio(clip_paths, audio_path, output_path="output_story.mp4
         clips = [VideoFileClip(c) for c in clip_paths if os.path.exists(c)]
         if not clips:
             return None
-            
+
         final = concatenate_videoclips(clips, method="compose")
         audio = AudioFileClip(audio_path)
-        
+
         if audio.duration > final.duration:
             final = final.loop(duration=audio.duration)
         else:
             final = final.subclip(0, audio.duration)
-            
+
         final = final.set_audio(audio)
         final.write_videofile(output_path, fps=24, codec="libx264", audio_codec="aac", verbose=False, logger=None)
-        
+
         for c in clips:
             c.close()
         audio.close()
         final.close()
-        
+
         return output_path
     except Exception as e:
         print(f"Merge error: {e}")
@@ -132,8 +146,8 @@ async def handle_story(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.reply_text("🔄 جاري تحليل القصة وتوليد المشاهد السينمائية...")
-    loop = asyncio.get_event_loop()
-    
+    loop = asyncio.get_running_loop()
+
     scenes = await loop.run_in_executor(None, split_story, text)
     clip_paths = []
 
@@ -143,7 +157,7 @@ async def handle_story(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if path:
             clip_paths.append(path)
         else:
-            await ctx.bot.send_message(chat_id=update.effective_chat.id, text=f"⚠️ تعذر توليد المشهد {i+1}، تأكد من صلاحية HF_TOKEN.")
+            await ctx.bot.send_message(chat_id=update.effective_chat.id, text=f"⚠️ تعذر توليد المشهد {i+1}، تأكد من صلاحية HF_TOKEN أو توفر النموذج.")
             break
 
     if not clip_paths:
@@ -162,10 +176,12 @@ async def handle_story(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if final_path and os.path.exists(final_path):
         with open(final_path, 'rb') as video_file:
             await ctx.bot.send_video(chat_id=update.effective_chat.id, video=video_file, caption="🎬 فيديو قصتك جاهز!")
-        
+
         for p in clip_paths + [audio_path, final_path]:
-            try: os.remove(p)
-            except: pass
+            try:
+                os.remove(p)
+            except OSError:
+                pass
     else:
         await ctx.bot.send_message(chat_id=update.effective_chat.id, text="❌ حدث خطأ أثناء دمج الفيديو.")
 
@@ -177,11 +193,11 @@ async def start_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 # ---------------------- Main ----------------------
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    Thread(target=run_web).start()
-    
+    Thread(target=run_web, daemon=True).start()
+
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_story))
-    
+
     print("🤖 Free Bot is running...")
     app.run_polling()
