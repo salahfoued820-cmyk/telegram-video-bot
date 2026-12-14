@@ -12,7 +12,7 @@ from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTyp
 
 # ---------------------- Config ----------------------
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
-HF_TOKEN = os.getenv("HF_TOKEN")  # توكن مجاني من موقع Hugging Face
+HF_TOKEN = os.getenv("HF_TOKEN") # توكن مجاني من موقع Hugging Face
 
 MAX_CLIPS = 3
 MAX_VIDEO_DURATION = 15
