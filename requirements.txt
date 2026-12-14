@@ -1,0 +1,5 @@
+python-telegram-bot==20.7
+edge-tts
+moviepy==1.0.3
+requests
+flask
