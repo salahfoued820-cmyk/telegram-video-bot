@@ -17,7 +17,7 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
 HF_TOKEN = os.getenv("HF_TOKEN")
 
 MAX_CLIPS = 3
-CLIP_DURATION = 4  # مدة كل مشهد بالثواني
+CLIP_DURATION = 4
 
 # ---------------------- Keep Alive Server for Render ----------------------
 app_web = Flask('')
@@ -32,7 +32,7 @@ def run_web():
 
 # ---------------------- Core Functions ----------------------
 def translate_to_english(text):
-    """ترجمة النص العربي للإنجليزية مجاناً ليفهمه نموذج الرسم بدقة"""
+    """ترجمة النص العربي للإنجليزية مجاناً"""
     if not re.search(r'[\u0600-\u06FF]', text):
         return text
     try:
@@ -55,7 +55,7 @@ def split_story(story, max_scenes=MAX_CLIPS):
     return prompts
 
 def generate_animated_scene(prompt, index):
-    """توليد صورة عالية الدقة عبر رابط Hugging Face الجديد وتحويلها لمشهد فيديو متحرك"""
+    """توليد صورة عبر Hugging Face وتحويلها لمشهد فيديو متحرك"""
     API_URL = "https://huggingface.co"
     headers = {"Authorization": f"Bearer {HF_TOKEN}"}
     
@@ -67,10 +67,9 @@ def generate_animated_scene(prompt, index):
             img = img.resize((768, 512))
             img.save(img_path)
             
-            # تحويل الصورة إلى مقطع فيديو بتأثير حركة سينمائية (Zoom-in)
             clip_path = f"temp_clip_{index}.mp4"
             clip = ImageClip(img_path).set_duration(CLIP_DURATION)
-            clip = clip.resize(lambda t: 1 + 0.04 * t)  # تقريب تدريجي ناعم
+            clip = clip.resize(lambda t: 1 + 0.04 * t)
             clip.write_videofile(clip_path, fps=24, codec="libx264", audio=False, verbose=False, logger=None)
             clip.close()
             
@@ -85,7 +84,7 @@ def generate_animated_scene(prompt, index):
         return None
 
 async def text_to_speech_free(text):
-    """تحويل القصة إلى صوت عربي أو إنجليزي احترافي مجاناً"""
+    """تحويل القصة إلى صوت عربي أو إنجليزي مجاناً"""
     try:
         audio_path = "temp_audio.mp3"
         is_arabic = bool(re.search(r'[\u0600-\u06FF]', text))
@@ -107,7 +106,6 @@ def merge_clips_with_audio(clip_paths, audio_path, output_path="output_story.mp4
         final = concatenate_videoclips(clips, method="compose")
         audio = AudioFileClip(audio_path)
         
-        # ضبط مدة الفيديو لتطابق مدة الصوت تماماً
         if audio.duration > final.duration:
             final = final.loop(duration=audio.duration)
         else:
